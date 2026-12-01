@@ -11,12 +11,12 @@ from torch.utils.tensorboard import SummaryWriter
 import numpy as np
 
 import sys
-sys.path.insert(0, "..")
+sys.path.append("..")
 
 from model_factory import ModelFactory
 
 from mask_dali_dataloader import masked_time_pipe
-from motion_mask_dataloader import motion_masked_time_pipe
+from motion_mask_dataloader import motion_masked_time_pipe, motion_masked_full_shuffle_pipe
 from nvidia.dali.plugin.pytorch import DALIRaggedIterator
 
 from time import time
@@ -29,6 +29,33 @@ from trainUtils import *
 from configParser import ConfigParser
 
 ST_RECON_TIME_MODEL = ['STReconTime','CNN3DReconTimeAttention']
+
+# Estratégias de pré-tarefa temporal disponíveis. Cada uma define o número de
+# classes do rótulo emitido pelo dataloader (e, portanto, do ``TemporalOrderHead``):
+#   * half_shuffle : esquerda/direita, 4 classes (herdado de MaskedInputTimeShuffleIteratorV2)
+#   * full_shuffle : embaralhamento completo, binário normal vs embaralhado
+TIME_N_CLASSES_BY_TASK = {'half_shuffle': 4, 'full_shuffle': 2}
+
+
+def resolve_time_task(config):
+    """Resolve e valida a estratégia temporal a partir do ``config``.
+
+    Retorna ``(time_task, time_n_classes)``. O número de classes pode vir
+    explícito em ``config['time_n_classes']`` (default: o esperado pela tarefa),
+    mas é validado contra a estratégia para evitar rótulos incompatíveis com o
+    head do modelo.
+    """
+    time_task = config.get('time_task', 'half_shuffle')
+    if time_task not in TIME_N_CLASSES_BY_TASK:
+        raise ValueError(f"Invalid time_task {time_task!r}; "
+                         f"expected one of {sorted(TIME_N_CLASSES_BY_TASK)}")
+    expected = TIME_N_CLASSES_BY_TASK[time_task]
+    time_n_classes = config.get('time_n_classes', expected)
+    if time_n_classes != expected:
+        raise ValueError(f"time_task {time_task!r} requires time_n_classes={expected}, "
+                         f"got {time_n_classes}")
+    return time_task, time_n_classes
+
 
 set_seed(12334)
 
@@ -100,7 +127,16 @@ class ReconArrowLoss(nn.Module):
 
     The ``log_var_*`` tensors are ``nn.Parameter``s, so they must be optimised:
     ``train()`` adds ``criterion.parameters()`` to the optimizer. Set
-    ``uncertainty_weighting=False`` to fall back to fixed ``w1``/``w2`` weights.
+    ``uncertainty_weighting=False`` to fall back to fixed ``w1``/``w2`` weights
+    (``total = w1 * recon_loss + w2 * time_loss``), which is guaranteed
+    non-negative and does not starve either task. ``forward`` always returns a
+    3-tuple ``(total, recon_loss.item, time_loss.item)`` so the training loop is
+    identical in both modes.
+
+    Note: ``recon_loss`` is a per-pixel mean (order 1e-2) while ``time_loss`` is
+    a per-sample cross-entropy (order 1e0), so with fixed weights a small ``w2``
+    (e.g. 0.03-0.1 relative to ``w1=1.0``) is needed to keep the two gradients
+    comparable.
     """
     def __init__(self, w1:float = 1.0, w2:float = 1.0, device='cuda:0',
                  uncertainty_weighting:bool = True):
@@ -127,23 +163,26 @@ class ReconArrowLoss(nn.Module):
         
         recon_loss = self.loss_huber(pred, target) / num_pixels_mask
 
-        with torch.no_grad():
-            baseline_mean = constant_fill_baseline(target, mask, fill='mean')
+        # with torch.no_grad():
+        #     baseline_mean = constant_fill_baseline(target, mask, fill='mean')
 
         time_loss = self.loss_time(pred_arrow, target_time.long().squeeze())
         
         if not self.uncertainty_weighting:
-            return self.w1 * recon_loss + self.w2 * time_loss
+            total_loss = self.w1 * recon_loss + self.w2 * time_loss
+            return total_loss, recon_loss.detach().item(), time_loss.detach().item()
 
         loss_recon = 0.5 * torch.exp(-self.log_var_recon) * recon_loss + 0.5 * self.log_var_recon
         loss_time = torch.exp(-self.log_var_time) * time_loss + 0.5 * self.log_var_time
         total_loss = loss_recon + loss_time
-        return total_loss, recon_loss.detach().item(), time_loss.detach().item(), baseline_mean.detach().item()
+        return total_loss, recon_loss.detach().item(), time_loss.detach().item()
     
 def get_criterion(config):
     modelName = config['model']
     if modelName in ST_RECON_TIME_MODEL:
         return ReconArrowLoss(
+            w1=config.get('w1', 1.0),
+            w2=config.get('w2', 1.0),
             uncertainty_weighting=config.get('uncertainty_weighting', True))
     else:
         raise ValueError(f"Invalid model {modelName}")
@@ -161,7 +200,12 @@ def create_dali_loaders(config):
     square_size = config.get('square_size', 4)
     cover_factor = config.get('cover_factor', 0.9)
 
+    time_task, _ = resolve_time_task(config)
+
     if "orig" in dataset:
+        if time_task != 'half_shuffle':
+            raise ValueError(f"time_task {time_task!r} is not supported by the 'orig' "
+                             "dataset (only 'half_shuffle' via masked_time_pipe)")
         pipeline_func = masked_time_pipe
         train_kwargs = dict(num_frames=31, seq_len=9, random_window=True,
                             cover_factor=cover_factor, square_size=square_size,
@@ -169,7 +213,6 @@ def create_dali_loaders(config):
         val_kwargs = dict(num_frames=31, seq_len=9, random_window=False,
                           cover_factor=cover_factor, square_size=square_size)
     elif "full" in dataset:
-        pipeline_func = motion_masked_time_pipe
         motion = dict(motion_method=config.get('motion_method', 'consecutive'),
                       motion_aggregate=config.get('motion_aggregate', 'sum'),
                       motion_min_saliency=config.get('motion_min_saliency', 0.01),
@@ -178,6 +221,15 @@ def create_dali_loaders(config):
         train_kwargs = dict(seq_len=9, cover_factor=cover_factor, square_size=square_size,
                             augment=config.get('augment', False), **motion)
         val_kwargs = dict(seq_len=9, cover_factor=cover_factor, square_size=square_size, **motion)
+
+        if time_task == 'full_shuffle':
+            pipeline_func = motion_masked_full_shuffle_pipe
+            shuffle_kwargs = dict(time_min_displacement=config.get('time_min_displacement', 2),
+                                  time_max_lis=config.get('time_max_lis', 6))
+            train_kwargs.update(shuffle_kwargs)
+            val_kwargs.update(shuffle_kwargs)
+        else:
+            pipeline_func = motion_masked_time_pipe
     else:
         raise ValueError(f"Invalid Dataset {dataset}")
 
@@ -214,9 +266,14 @@ def recon_time_step(model, batch, criterion):
     
     y_recon, y_arrow = model(x_masked, x_time)
 
-    loss = criterion(y_recon, x, y_arrow, l_time, mask)
+    total_loss, loss_recon, loss_time = criterion(y_recon, x, y_arrow, l_time, mask)
+
+    # Diagnostic: does the temporal-order head actually classify, or is the flat
+    # CE hiding a collapsed/at-chance head? (chance = 1/n_classes: 0.25 for
+    # half_shuffle/4 classes, 0.5 for full_shuffle/2 classes)
+    time_acc = (y_arrow.argmax(dim=1) == l_time.long().squeeze()).float().mean().item()
     
-    return loss
+    return total_loss, loss_recon, loss_time, time_acc
 
 def get_step_func(config):
     modelName = config['model']
@@ -231,9 +288,14 @@ def train(config):
 
     trainLoader, valLoader = create_dali_loaders(config)
 
+    _, time_n_classes = resolve_time_task(config)
+    detach_time = config.get('time_detach', True)
+
     model = ModelFactory.create_model(model_name=config['model'],
                                       inner_channel=config['in_channel'],
-                                      out_channel=config['out_channel'])
+                                      out_channel=config['out_channel'],
+                                      time_n_classes=time_n_classes,
+                                      detach_time=detach_time)
     model = model.to(device=device)
 
     savedModel = config.get('saved_model', None)
@@ -266,13 +328,14 @@ def train(config):
         
         loss_value = 0.0
         n_batches = 0
+        time_acc_value = 0.0
 
         t_train = tqdm(trainLoader, unit='batch')
 
         model.train()
         for batch in t_train:
             try:
-                loss, loss_recon, loss_time, baseline_mean = step_func(model, batch, criterion)
+                loss, loss_recon, loss_time, time_acc = step_func(model, batch, criterion)
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -280,9 +343,12 @@ def train(config):
 
                 loss_value += loss.detach().item()
                 n_batches += 1
+                time_acc_value += time_acc
                 
                 desc = f"Epoch {epoch} Loss Recon {loss_recon:.4f} Loss Time {loss_time:.4f} Loss {loss_value/n_batches:.4f}"
-                desc = f"{desc} Ratio {loss_recon / baseline_mean:.4f}"
+                desc = f"{desc} TimeAcc {time_acc:.3f}"
+                desc = f"{desc} s_r {criterion.log_var_recon.item():+.2f} s_t {criterion.log_var_time.item():+.2f}"
+                #desc = f"{desc} Ratio {loss_recon / baseline_mean:.4f}"
                 desc = f"{desc} Elapsed Time {time()-tic:.3f}"
                 
                 t_train.set_description(desc)
@@ -292,9 +358,11 @@ def train(config):
                 return
         
         train_loss = loss_value / n_batches
+        train_time_acc = time_acc_value / n_batches
         
         loss_value = 0.0
         n_batches = 0
+        time_acc_value = 0.0
         
         t_val = tqdm(valLoader, unit='batch')
 
@@ -302,12 +370,13 @@ def train(config):
         for batch in t_val:
             try:
                 with torch.no_grad():
-                    loss = step_func(model, batch, criterion)
+                    loss, _, _, time_acc = step_func(model, batch, criterion)
                 
                 loss_value += loss.detach().item()
                 n_batches += 1
+                time_acc_value += time_acc
 
-                desc = f"Epoch {epoch} Loss {loss_value/n_batches:.4f}"
+                desc = f"Epoch {epoch} Loss {loss_value/n_batches:.4f} TimeAcc {time_acc:.3f}"
                 desc = f"{desc} Elapsed Time {time()-tic:.3f}"
                 
                 t_val.set_description(desc)
@@ -319,16 +388,21 @@ def train(config):
         scheduler.step()
         
         val_loss = loss_value / n_batches
+        val_time_acc = time_acc_value / n_batches
 
         # Tensorboard logging
         writer.add_scalar("Loss/train", train_loss, epoch)
         writer.add_scalar("Loss/val", val_loss, epoch)
+        writer.add_scalar("Time/train_acc", train_time_acc, epoch)
+        writer.add_scalar("Time/val_acc", val_time_acc, epoch)
+        writer.add_scalar("Weight/log_var_recon", criterion.log_var_recon.item(), epoch)
+        writer.add_scalar("Weight/log_var_time", criterion.log_var_time.item(), epoch)
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             saveModel(config=config, model=model, epoch=epoch, val_loss=val_loss, val_acc=0.0)
 
-        epochReport = f"Train Loss {train_loss:.4f} Val Loss {val_loss:.4f}\n"
+        epochReport = f"Train Loss {train_loss:.4f} Val Loss {val_loss:.4f} Val TimeAcc {val_time_acc:.4f}\n"
         print(f"Epoch {epoch} LR {optimizer.param_groups[0]['lr']:.4f} {epochReport}")
         print(f"Elapsed Time {time() - start_time:.4f}")
 

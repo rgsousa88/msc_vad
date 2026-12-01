@@ -429,20 +429,25 @@ class MaskedInputTimeShuffleIteratorV2(MaskedInputIteratorV2):
         self.mask_prob = mask_prob
 
     def gerar_combinacao(self, N: int, start:int=0):
+        # NOTE: the coin must be drawn exactly once. The previous version drew it
+        # inside the rejection loop, so a rejected shuffle re-rolled the coin and
+        # biased the labels toward "identity" (~58.5% vs 41.5% per half). The
+        # loop below only searches for a *valid* shuffle (<= 1 fixed point) and
+        # keeps coin == 1 fixed throughout.
+        v = list(range(start, start + N))
+        if not self.shuffle_temporal:
+            return v, 0
+
+        coin = random.randint(0, 1)
+        if coin == 0:
+            return v, coin
+
         while True:
-            indices = range(start, start + N)
-            v = list(indices)
-            if not self.shuffle_temporal:
-                return v, 0
-            
-            coin = random.randint(0, 1)
-            if coin == 0:
-                return v, coin
-            
-            random.shuffle(v)
-            acertos = sum(1 for i,idx in enumerate(indices) if v[i] == idx)
+            w = v[:]
+            random.shuffle(w)
+            acertos = sum(1 for i, idx in enumerate(v) if w[i] == idx)
             if acertos <= 1:
-                return v, coin
+                return w, coin
 
     def generate_positions(self,):
         left_part, left_label = self.gerar_combinacao(N=self.middle_frame, start=0)

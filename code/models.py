@@ -693,14 +693,15 @@ class TemporalOrderHead(nn.Module):
 
 
 class CNN3DReconTime(nn.Module):
-    def __init__(self, inner_channel=32, out_channel=64):
+    def __init__(self, inner_channel=32, out_channel=64, time_n_classes=4, detach_time=True):
         super().__init__()
         self.inner_channel = inner_channel
         self.out_channel = out_channel
+        self.detach_time = detach_time
 
         self.encoder = CNN3DEncoder(inner_channel=inner_channel, out_channel=out_channel)
         self.decoder = CNN3DDecoder(inner_channel=out_channel, out_channel=3)
-        self.time_head = TemporalOrderHead(in_channels=out_channel, n_classes=4)
+        self.time_head = TemporalOrderHead(in_channels=out_channel, n_classes=time_n_classes)
 
     def forward(self, x, x_arrow):
         encoded = self.encoder(x)
@@ -708,29 +709,42 @@ class CNN3DReconTime(nn.Module):
 
         # Keep the full (N, C, T, H, W) feature map: TemporalOrderHead models the
         # temporal order instead of collapsing T with a max-pool.
+        #
+        # The temporal task shares the encoder with the reconstruction branch. The
+        # half-shuffle task (4 classes) was historically detached because forcing
+        # its gradient into the encoder was uninformative and degraded the recon
+        # features (see AGENTS.md). ``detach_time=True`` preserves that behaviour:
+        # the order head reads the recon-shaped features without back-propagating
+        # into them. The new ``full_shuffle`` task (2 classes) sets
+        # ``detach_time=False`` so the temporal pretask actually shapes the shared
+        # encoder.
         enc_time = self.encoder(x_arrow)
+        if self.detach_time:
+            enc_time = enc_time.detach()
         time_pred = self.time_head(enc_time)
 
         return recon, time_pred
 
 class CNN3DReconTimeAttention(CNN3DReconTime):
-    def __init__(self, inner_channel=32, out_channel=64):
-        super().__init__(inner_channel=inner_channel, out_channel=out_channel)
+    def __init__(self, inner_channel=32, out_channel=64, time_n_classes=4, detach_time=True):
+        super().__init__(inner_channel=inner_channel, out_channel=out_channel,
+                         time_n_classes=time_n_classes, detach_time=detach_time)
 
         self.encoder = CNN3DEncoderAttention(inner_channel=inner_channel, out_channel=out_channel)
         # time_head is inherited from CNN3DReconTime (TemporalOrderHead); the
         # channel attention is provided by the encoder above.
 
 class STReconTime(nn.Module):
-    def __init__(self, inner_channel=32, out_channel=64):
+    def __init__(self, inner_channel=32, out_channel=64, time_n_classes=4, detach_time=True):
         super().__init__()
         self.inner_channel = inner_channel
         self.out_channel = out_channel
+        self.detach_time = detach_time
 
         self.encoder = STEncoder(inner_channel=inner_channel, out_channel=out_channel, norm_type='instance')
         self.decoder = STDecoder(inner_channel=out_channel, out_channel=3)
 
-        self.time_head = TemporalOrderHead(in_channels=out_channel, n_classes=4)
+        self.time_head = TemporalOrderHead(in_channels=out_channel, n_classes=time_n_classes)
 
     def forward(self, x, x_arrow):
         encoded = self.encoder(x)
@@ -738,7 +752,11 @@ class STReconTime(nn.Module):
         recon = self.decoder(encoded)
 
         # Order-aware temporal head over the full feature map (keeps T).
+        # Detach is configurable for the same reason as CNN3DReconTime (see its
+        # docstring): half_shuffle detaches, full_shuffle attaches.
         enc_time = self.encoder(x_arrow)
+        if self.detach_time:
+            enc_time = enc_time.detach()
         time_pred = self.time_head(enc_time)
 
         return recon, time_pred

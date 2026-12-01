@@ -10,10 +10,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import sys
+sys.path.append("..")
+
 from model_factory import ModelFactory
 
 from mask_dali_dataloader import masked_time_pipe
-from motion_mask_dataloader import motion_masked_time_pipe
+from motion_mask_dataloader import motion_masked_time_pipe, motion_masked_full_shuffle_pipe
 from nvidia.dali.plugin.pytorch import DALIRaggedIterator
 
 from configParser import ConfigParser
@@ -22,11 +25,12 @@ from trainUtils import set_device
 
 __allow_list__ = (".jpg", ".jpeg", ".png", ".tiff", ".tif")
 
-from train_conv_att_new_motion_recon_time import ST_RECON_TIME_MODEL
+from train_conv_att_new_motion_recon_time import ST_RECON_TIME_MODEL, resolve_time_task
 
 from torch.distributions import Normal
 import math
 from sklearn.metrics import roc_auc_score, roc_curve, auc
+
 
 def gaussian_filter_(support, sigma):
     mu = support[len(support) // 2 - 1]
@@ -148,7 +152,11 @@ def build_loader(config:dict, annotation_path:str, workers:int=4, device="cpu"):
         test_mask_prob = config.get('test_mask_prob', 1.0)
         square_size = config.get('square_size', 4)
         cover_factor = config.get('cover_factor', 0.9)
+        time_task, _ = resolve_time_task(config)
         if "orig" in dataset:
+            if time_task != 'half_shuffle':
+                raise ValueError(f"time_task {time_task!r} is not supported by the 'orig' "
+                                 "dataset (only 'half_shuffle' via masked_time_pipe)")
             test_pipe = masked_time_pipe(ann_file=annotation_path,
                                     num_frames=config['seqLen'],
                                     seq_len=config['seqLen'],
@@ -161,7 +169,14 @@ def build_loader(config:dict, annotation_path:str, workers:int=4, device="cpu"):
                                     cover_factor=cover_factor, square_size=square_size,
                                     random_window=False)
         elif "full" in dataset:
-            test_pipe = motion_masked_time_pipe(ann_file=annotation_path,
+            if time_task == 'full_shuffle':
+                pipe_func = motion_masked_full_shuffle_pipe
+                shuffle_kwargs = dict(time_min_displacement=config.get('time_min_displacement', 2),
+                                      time_max_lis=config.get('time_max_lis', 6))
+            else:
+                pipe_func = motion_masked_time_pipe
+                shuffle_kwargs = {}
+            test_pipe = pipe_func(ann_file=annotation_path,
                                     seq_len=config['seqLen'],
                                     batch_size=config['batch_size'],
                                     pipe_batch_size=config['batch_size'],
@@ -174,7 +189,8 @@ def build_loader(config:dict, annotation_path:str, workers:int=4, device="cpu"):
                                     motion_aggregate=config.get('motion_aggregate', 'sum'),
                                     motion_min_saliency=config.get('motion_min_saliency', 0.01),
                                     motion_sigma=config.get('motion_sigma', 1.0),
-                                    motion_res=config.get('motion_res', 64))
+                                    motion_res=config.get('motion_res', 64),
+                                    **shuffle_kwargs)
         else:
             raise ValueError(f"Invalid Dataset {dataset}")
     else:
@@ -298,9 +314,14 @@ def compute_anomaly_scores(model, annotation_path:str, config, workers:int = 4, 
 def load_model(config, device="cpu"):
     factory = ModelFactory()
 
+    _, time_n_classes = resolve_time_task(config)
+    detach_time = config.get('time_detach', True)
+
     model = factory.create_model(model_name=config['model'],
                                  inner_channel=config['in_channel'],
-                                 out_channel=config['out_channel'])
+                                 out_channel=config['out_channel'],
+                                 time_n_classes=time_n_classes,
+                                 detach_time=detach_time)
     
     print(f"Loading {config['saved_model']}")
     checkpoint = torch.load(config['saved_model'])
@@ -321,19 +342,6 @@ def load_model(config, device="cpu"):
     model.eval()
 
     return model
-
-def ppt_plot(scores, labels):
-    import plotext as ptt
-
-    fig = ptt.figure
-    fig.clear()
-
-    sig1 = fig.signal(labels).lines()
-    sig2 = fig.signal(scores).lines()
-
-    fig.draw(sig1)
-    fig.draw(sig2)
-    fig.show()
 
 def compute_anomaly_score_per_video(model, config, ann_file:str):
     sample_id = os.path.basename(ann_file).replace("annotation_",'').replace(".csv",'')
@@ -367,7 +375,7 @@ def compute_anomaly_score_per_video(model, config, ann_file:str):
     return key, 
 
 def compute_anomaly_score_per_video_v2(model, config, ann_file:str):
-    sample_id = os.path.basename(ann_file).replace("annotation_",'').replace(".csv",'')
+    sample_id = os.path.basename(ann_file).replace("annotation_test_",'').replace("_full_frame",'').replace(".csv",'')
     label_path = os.path.join(config['test_label_path'],f"{sample_id}.npy")
     labels = np.load(label_path)
     result_scores_dict = compute_anomaly_scores(model, ann_file, config, device=device)
@@ -399,16 +407,17 @@ def compute_anomaly_score_per_video_v2(model, config, ann_file:str):
     #     print(f"Frame {i} Scores R {r} Scores T {t} Labels {labels[i]}")
     
     scores_r = np.array(scores_r)
-    scores_r = normalize(scores_r)
+    #scores_r = normalize(scores_r)
 
     scores_t = np.array(scores_t)
-    scores_t = normalize(scores_t)
+    #scores_t = normalize(scores_t)
 
     # for i,score_tuple in enumerate(zip(scores_r, scores_t)):
     #     r,t = score_tuple
     #     print(f"Frame {i} Scores R {r} Scores T {t} Labels {labels[i]}")
 
     scores = scores_r + scores_t
+    scores = normalize(scores)
     
     # print(f"Scores {scores} Labels {labels}")
     # for i,(s,l) in enumerate(zip(scores, labels)):
